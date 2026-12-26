@@ -1,4 +1,4 @@
-const firebaseConfig = {
+export const firebaseConfig = {
   apiKey: "AIzaSyCtBxT96vF44EvCkz8DnmNYFrOTmw40W40",
   authDomain: "ar-shooter-7e3b3.firebaseapp.com",
   databaseURL: "https://ar-shooter-7e3b3-default-rtdb.asia-southeast1.firebasedatabase.app",

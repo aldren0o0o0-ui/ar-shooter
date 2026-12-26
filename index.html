@@ -7,7 +7,10 @@
 <style>
   body { margin:0; overflow:hidden; background:#000; color:#fff; font-family:sans-serif; user-select:none; }
   video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; }
-  #cross { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); font-size:48px; color:red; }
+  #cross, #hit { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); pointer-events:none; }
+  #cross { font-size:48px; color:red; }
+  #hit { font-size:90px; color:#fff; opacity:0; }
+  #flash { position:fixed; inset:0; opacity:0; pointer-events:none; }
   #top { position:fixed; top:0; left:0; right:0; padding:10px; background:rgba(0,0,0,.6); text-align:center; }
   #bottom { position:fixed; bottom:20px; left:0; right:0; text-align:center; }
   button, input { font-size:18px; padding:12px; margin:4px; border:0; border-radius:8px; }
@@ -18,7 +21,9 @@
 </head>
 <body>
 <video id="video" autoplay muted playsinline></video>
+<div id="flash"></div>
 <div id="cross">+</div>
+<div id="hit">✖</div>
 <div id="top">
   <div id="msg">Tap Start</div>
   <div id="stats"></div>
@@ -31,37 +36,54 @@
   <button id="rematch" class="hide">Rematch</button>
 </div>
 <div id="bottom" class="hide">
+  <button id="scan">Scan Enemy</button><br>
   <button id="reload">Reload</button>
   <button id="fire">FIRE</button>
 </div>
 
 <script type="module">
-// PASTE YOUR FIREBASE CONFIG HERE (Step 4)
-const firebaseConfig = {
-  apiKey: "AIzaSyCtBxT96vF44EvCkz8DnmNYFrOTmw40W40",
-  authDomain: "ar-shooter-7e3b3.firebaseapp.com",
-  databaseURL: "https://ar-shooter-7e3b3-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "ar-shooter-7e3b3",
-  storageBucket: "ar-shooter-7e3b3.firebasestorage.app",
-  messagingSenderId: "643102854694",
-  appId: "1:643102854694:web:dd631c0dd1ce906a09e0e7",
-  measurementId: "G-VDHC767MCR"
-};
-
+import { firebaseConfig } from "./config.js";
 
 const $ = (id) => document.getElementById(id);
 const say = (text) => $("msg").textContent = text;
 window.addEventListener("error", (e) => say("Error: " + e.message));
 window.addEventListener("unhandledrejection", (e) => say("Error: " + e.reason));
 
-let detector, db, fb, code, me, enemy, room;
+let detector, db, fb, code, me, enemy, room, audio;
+let target = null;   // enemy shirt color (hue)
+let lastHp = 100;
 let ammo = 10;
 
 const showAmmo = () => $("fire").textContent = "FIRE (" + ammo + ")";
 showAmmo();
 
+// ---------- Effects ----------
+function flash(color) {
+  $("flash").style.background = color;
+  $("flash").animate([{ opacity: 0.6 }, { opacity: 0 }], 250);
+}
+
+function hitMarker() {
+  $("hit").animate([{ opacity: 1 }, { opacity: 0 }], 400);
+}
+
+function gunshot() {
+  const length = audio.sampleRate * 0.2;
+  const buffer = audio.createBuffer(1, length, audio.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) {
+    data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 3);
+  }
+  const source = audio.createBufferSource();
+  source.buffer = buffer;
+  source.connect(audio.destination);
+  source.start();
+}
+
+// ---------- Camera and detector ----------
 $("start").onclick = async () => {
   $("start").disabled = true;
+  audio = new AudioContext();
   say("Loading camera and detector...");
   const stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: "environment" }, audio: false
@@ -84,10 +106,10 @@ $("start").onclick = async () => {
   $("start").classList.add("hide");
   $("bottom").classList.remove("hide");
   $("lobby").classList.remove("hide");
-  say("Practice mode: shoot a person, or create/join a room");
+  say("Create or join a room");
 };
 
-// Is a person under the crosshair (center of the camera)?
+// ---------- Aiming ----------
 function aimingAtPerson() {
   const v = $("video");
   const x = v.videoWidth / 2, y = v.videoHeight / 2;
@@ -98,19 +120,65 @@ function aimingAtPerson() {
   });
 }
 
+const canvas = document.createElement("canvas");
+canvas.width = canvas.height = 20;
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+// Bright colors found under the crosshair
+function centerHues() {
+  const v = $("video");
+  const size = Math.round(Math.min(v.videoWidth, v.videoHeight) * 0.05);
+  ctx.drawImage(v, (v.videoWidth - size) / 2, (v.videoHeight - size) / 2,
+    size, size, 0, 0, 20, 20);
+  const p = ctx.getImageData(0, 0, 20, 20).data;
+  const hues = [];
+  for (let i = 0; i < p.length; i += 4) {
+    const r = p[i], g = p[i + 1], b = p[i + 2];
+    const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+    if (max < 60 || d / max < 0.4) continue;  // skip dark or dull pixels
+    let h = max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    hues.push((h * 60 + 360) % 360);
+  }
+  return hues;
+}
+
+function matchesEnemy() {
+  const close = centerHues().filter(
+    (h) => Math.abs(((h - target + 540) % 360) - 180) <= 20);
+  return close.length >= 120;  // at least 30% of the 400 pixels
+}
+
+$("scan").onclick = () => {
+  const hues = centerHues();
+  if (hues.length < 200) return say("Color too dull. Aim at a bright shirt");
+  let x = 0, y = 0;
+  for (const h of hues) {
+    x += Math.cos(h * Math.PI / 180);
+    y += Math.sin(h * Math.PI / 180);
+  }
+  target = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  $("scan").textContent = "Enemy scanned ✔ (rescan)";
+  say("Enemy color saved");
+};
+
+// ---------- Shooting ----------
 function gameOver() {
   return room && (room.player1.health <= 0 || room.player2?.health <= 0);
 }
 
 $("fire").onclick = () => {
   if (code && (!room?.player2 || gameOver())) return;
+  if (target === null) return say("Scan your enemy first");
   if (ammo <= 0) return say("Out of ammo. Reload!");
   ammo--;
   showAmmo();
+  gunshot();
+  flash("orange");
   navigator.vibrate?.(50);
 
-  if (!aimingAtPerson()) return say("Miss");
+  if (!aimingAtPerson() || !matchesEnemy()) return say("Miss");
   say("HIT!");
+  hitMarker();
   if (code) {
     fb.runTransaction(fb.ref(db, `rooms/${code}/${enemy}/health`),
       (hp) => hp === null ? hp : Math.max(hp - 10, 0));
@@ -128,9 +196,9 @@ $("reload").onclick = () => {
   }, 1500);
 };
 
+// ---------- Multiplayer ----------
 async function connect() {
   if (db) return;
-  if (!firebaseConfig.databaseURL) throw new Error("Add your Firebase config first");
   const base = "https://www.gstatic.com/firebasejs/10.12.2/";
   const app = await import(base + "firebase-app.js");
   fb = await import(base + "firebase-database.js");
@@ -151,6 +219,17 @@ function enterRoom(newCode, player) {
     const mine = room[me].health, theirs = room[enemy].health;
     $("stats").textContent = `You: ${mine} HP | Enemy: ${theirs} HP`;
     $("rematch").classList.toggle("hide", !gameOver());
+
+    if (mine < lastHp) {
+      flash("red");
+      navigator.vibrate?.(200);
+    }
+    if (mine > lastHp) {  // rematch started
+      ammo = 10;
+      showAmmo();
+    }
+    lastHp = mine;
+
     if (mine <= 0) say("YOU LOSE");
     else if (theirs <= 0) say("YOU WIN");
     else say("Fight!");
@@ -176,8 +255,6 @@ $("join").onclick = async () => {
 };
 
 $("rematch").onclick = () => {
-  ammo = 10;
-  showAmmo();
   fb.set(fb.ref(db, "rooms/" + code), {
     player1: { health: 100 }, player2: { health: 100 }
   });

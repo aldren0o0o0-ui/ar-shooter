@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>AR Shooter</title>
+<style>
+  body { margin:0; overflow:hidden; background:#000; color:#fff; font-family:sans-serif; user-select:none; }
+  video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; }
+  #cross { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); font-size:48px; color:red; }
+  #top { position:fixed; top:0; left:0; right:0; padding:10px; background:rgba(0,0,0,.6); text-align:center; }
+  #bottom { position:fixed; bottom:20px; left:0; right:0; text-align:center; }
+  button, input { font-size:18px; padding:12px; margin:4px; border:0; border-radius:8px; }
+  input { width:90px; }
+  #fire { background:red; color:#fff; font-size:28px; padding:20px 40px; }
+  .hide { display:none; }
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline></video>
+<div id="cross">+</div>
+<div id="top">
+  <div id="msg">Tap Start</div>
+  <div id="stats"></div>
+  <button id="start">Start</button>
+  <div id="lobby" class="hide">
+    <button id="create">Create Room</button>
+    <input id="codeInput" inputmode="numeric" maxlength="4" placeholder="Code">
+    <button id="join">Join</button>
+  </div>
+  <button id="rematch" class="hide">Rematch</button>
+</div>
+<div id="bottom" class="hide">
+  <button id="reload">Reload</button>
+  <button id="fire">FIRE</button>
+</div>
+
+<script type="module">
+// PASTE YOUR FIREBASE CONFIG HERE (Step 4)
+const firebaseConfig = {
+  apiKey: "",
+  authDomain: "",
+  databaseURL: "",
+  projectId: "",
+  appId: ""
+};
+
+const $ = (id) => document.getElementById(id);
+const say = (text) => $("msg").textContent = text;
+window.addEventListener("error", (e) => say("Error: " + e.message));
+window.addEventListener("unhandledrejection", (e) => say("Error: " + e.reason));
+
+let detector, db, fb, code, me, enemy, room;
+let ammo = 10;
+
+const showAmmo = () => $("fire").textContent = "FIRE (" + ammo + ")";
+showAmmo();
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  say("Loading camera and detector...");
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "environment" }, audio: false
+  });
+  $("video").srcObject = stream;
+  await $("video").play();
+
+  const url = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+  const vision = await import(url + "/vision_bundle.mjs");
+  const files = await vision.FilesetResolver.forVisionTasks(url + "/wasm");
+  detector = await vision.ObjectDetector.createFromOptions(files, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite"
+    },
+    runningMode: "VIDEO",
+    categoryAllowlist: ["person"],
+    scoreThreshold: 0.4
+  });
+
+  $("start").classList.add("hide");
+  $("bottom").classList.remove("hide");
+  $("lobby").classList.remove("hide");
+  say("Practice mode: shoot a person, or create/join a room");
+};
+
+// Is a person under the crosshair (center of the camera)?
+function aimingAtPerson() {
+  const v = $("video");
+  const x = v.videoWidth / 2, y = v.videoHeight / 2;
+  return detector.detectForVideo(v, performance.now()).detections.some((d) => {
+    const b = d.boundingBox;
+    return x >= b.originX && x <= b.originX + b.width &&
+           y >= b.originY && y <= b.originY + b.height;
+  });
+}
+
+function gameOver() {
+  return room && (room.player1.health <= 0 || room.player2?.health <= 0);
+}
+
+$("fire").onclick = () => {
+  if (code && (!room?.player2 || gameOver())) return;
+  if (ammo <= 0) return say("Out of ammo. Reload!");
+  ammo--;
+  showAmmo();
+  navigator.vibrate?.(50);
+
+  if (!aimingAtPerson()) return say("Miss");
+  say("HIT!");
+  if (code) {
+    fb.runTransaction(fb.ref(db, `rooms/${code}/${enemy}/health`),
+      (hp) => hp === null ? hp : Math.max(hp - 10, 0));
+  }
+};
+
+$("reload").onclick = () => {
+  say("Reloading...");
+  $("fire").disabled = true;
+  setTimeout(() => {
+    ammo = 10;
+    showAmmo();
+    $("fire").disabled = false;
+    say("Ready");
+  }, 1500);
+};
+
+async function connect() {
+  if (db) return;
+  if (!firebaseConfig.databaseURL) throw new Error("Add your Firebase config first");
+  const base = "https://www.gstatic.com/firebasejs/10.12.2/";
+  const app = await import(base + "firebase-app.js");
+  fb = await import(base + "firebase-database.js");
+  db = fb.getDatabase(app.initializeApp(firebaseConfig));
+}
+
+function enterRoom(newCode, player) {
+  code = newCode;
+  me = player;
+  enemy = player === "player1" ? "player2" : "player1";
+  $("lobby").classList.add("hide");
+
+  fb.onValue(fb.ref(db, "rooms/" + code), (snap) => {
+    room = snap.val();
+    if (!room?.player1) return;
+    if (!room.player2) return say("Room " + code + ": waiting for player 2");
+
+    const mine = room[me].health, theirs = room[enemy].health;
+    $("stats").textContent = `You: ${mine} HP | Enemy: ${theirs} HP`;
+    $("rematch").classList.toggle("hide", !gameOver());
+    if (mine <= 0) say("YOU LOSE");
+    else if (theirs <= 0) say("YOU WIN");
+    else say("Fight!");
+  });
+}
+
+$("create").onclick = async () => {
+  await connect();
+  const newCode = String(Math.floor(1000 + Math.random() * 9000));
+  await fb.set(fb.ref(db, "rooms/" + newCode), { player1: { health: 100 } });
+  enterRoom(newCode, "player1");
+};
+
+$("join").onclick = async () => {
+  await connect();
+  const entered = $("codeInput").value.trim();
+  if (!/^\d{4}$/.test(entered)) return say("Enter the 4-digit code");
+  const snap = await fb.get(fb.ref(db, "rooms/" + entered));
+  if (!snap.exists()) return say("Room not found");
+  if (snap.val().player2) return say("Room is full");
+  await fb.set(fb.ref(db, `rooms/${entered}/player2`), { health: 100 });
+  enterRoom(entered, "player2");
+};
+
+$("rematch").onclick = () => {
+  ammo = 10;
+  showAmmo();
+  fb.set(fb.ref(db, "rooms/" + code), {
+    player1: { health: 100 }, player2: { health: 100 }
+  });
+};
+</script>
+</body>
+</html>
